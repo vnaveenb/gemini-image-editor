@@ -70,10 +70,14 @@ export const FilterIcon: React.FC<IconProps> = ({ className }) => (
     </svg>
 );
 
-export const ContrastIcon: React.FC<IconProps> = ({ className }) => (
+export const AdjustmentsIcon: React.FC<IconProps> = ({ className }) => (
     <svg xmlns="http://www.w3.org/2000/svg" className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-        <path strokeLinecap="round" strokeLinejoin="round" d="M12 3v18m9-9H3" />
-        <path strokeLinecap="round" strokeLinejoin="round" d="M12 12a9 9 0 100-18 9 9 0 000 18zM12 12a9 9 0 110-18 9 9 0 010 18z" />
-        <path d="M12 3a9 9 0 000 18V3z" fill="currentColor"/>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M12 6V4m0 16v-2m8-10h2M4 12H2m16.95.45l1.41-1.41M5.05 5.05L3.64 3.64m16.97 16.97l-1.41-1.41M5.05 18.95l-1.41 1.41M12 18a6 6 0 100-12 6 6 0 000 12z" />
+    </svg>
+);
+
+export const CropIcon: React.FC<IconProps> = ({ className }) => (
+    <svg xmlns="http://www.w3.org/2000/svg" className={className} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M7.629,1.575l-4.054,4.054C2.249,6.954,1.5,8.459,1.5,10.035V14.5H6M1.5,7.629V6M16.371,22.425l4.054-4.054C21.751,17.046,22.5,15.541,22.5,13.965V9.5H18M22.5,16.371V18" />
     </svg>
 );

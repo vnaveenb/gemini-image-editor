@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useRef, useEffect } from 'react';
 import type { ImageFile } from '../types';
 import { editImage, editImageWithMask } from '../services/geminiService';
-import { UploadIcon, SparklesIcon, DownloadIcon, CompareIcon, WarningIcon, CloseIcon, UndoIcon, RedoIcon, BrushIcon, UrlIcon, FilterIcon, ContrastIcon } from './icons/Icons';
+import { UploadIcon, SparklesIcon, DownloadIcon, CompareIcon, WarningIcon, CloseIcon, UndoIcon, RedoIcon, BrushIcon, UrlIcon, FilterIcon, AdjustmentsIcon, CropIcon } from './icons/Icons';
 import Spinner from './Spinner';
 
 const promptSuggestions = [
@@ -28,6 +28,14 @@ interface EditHistoryEntry {
   prompt: string;
 }
 
+const aspectRatios: { [key: string]: number | null } = {
+    'freeform': null,
+    '1:1': 1,
+    '16:9': 16 / 9,
+    '4:3': 4 / 3,
+};
+
+
 const ImageEditor: React.FC = () => {
   const [originalImage, setOriginalImage] = useState<ImageFile | null>(null);
   const [history, setHistory] = useState<EditHistoryEntry[]>([]);
@@ -48,9 +56,23 @@ const ImageEditor: React.FC = () => {
   const isDrawing = useRef<boolean>(false);
   const lastPos = useRef<{ x: number; y: number } | null>(null);
 
-  // Contrast state
-  const [isAdjustingContrast, setIsAdjustingContrast] = useState<boolean>(false);
-  const [contrastValue, setContrastValue] = useState<number>(0);
+  // Manual Adjustments State
+  const [isAdjusting, setIsAdjusting] = useState<boolean>(false);
+  const [adjustments, setAdjustments] = useState({
+      brightness: 0,
+      contrast: 0,
+      saturate: 0,
+      blur: 0,
+  });
+
+  // Cropping State
+  const [isCropping, setIsCropping] = useState<boolean>(false);
+  const [cropBox, setCropBox] = useState({ x: 0, y: 0, width: 0, height: 0 });
+  const [activeAspectRatio, setActiveAspectRatio] = useState<string>('freeform');
+  const [draggingHandle, setDraggingHandle] = useState<string | null>(null);
+  const cropImageRef = useRef<HTMLImageElement>(null);
+  const startDragState = useRef({ x: 0, y: 0, box: { x: 0, y: 0, width: 0, height: 0 } });
+
 
   const currentEditedImage = history[historyIndex]?.imageBase64 || null;
 
@@ -185,8 +207,7 @@ const ImageEditor: React.FC = () => {
     }
 
     try {
-      // The image sent for a standard edit should always be the original to avoid cumulative degradation
-      const baseImageForEdit = (isAnnotating && imageForEditing) ? imageForEditing : originalImage!;
+      const baseImageForEdit = (isAnnotating && imageForEditing) ? imageForEditing : (currentEditedImage ? {base64: currentEditedImage, mimeType: 'image/png', name: 'edited.png'} : originalImage!);
       
       const generatedImageBase64 = isAnnotating && maskFile
         ? await editImageWithMask(baseImageForEdit, maskFile, currentPrompt)
@@ -231,30 +252,74 @@ const ImageEditor: React.FC = () => {
         setIsLoading(false);
     }
   }
-  
-  const handleApplyContrast = async () => {
-    if (contrastValue === 0) {
-        setIsAdjustingContrast(false);
-        return;
-    }
 
-    const magnitude = Math.abs(contrastValue);
-    const direction = contrastValue > 0 ? 'Increase' : 'Decrease';
-    let strength = '';
+    const generateAdjustmentPrompt = () => {
+        const parts: string[] = [];
+        const getStrength = (val: number) => {
+            const mag = Math.abs(val);
+            if (mag <= 10) return 'subtly';
+            if (mag <= 25) return 'slightly';
+            if (mag <= 50) return 'moderately';
+            if (mag <= 75) return 'significantly';
+            return 'dramatically';
+        };
 
-    if (magnitude <= 25) strength = 'slightly';
-    else if (magnitude <= 50) strength = 'moderately';
-    else if (magnitude <= 75) strength = 'significantly';
-    else strength = 'dramatically';
+        if (adjustments.brightness !== 0) {
+            parts.push(`${getStrength(adjustments.brightness)} ${adjustments.brightness > 0 ? 'increase' : 'decrease'} the brightness`);
+        }
+        if (adjustments.contrast !== 0) {
+            parts.push(`${getStrength(adjustments.contrast)} ${adjustments.contrast > 0 ? 'increase' : 'decrease'} the contrast`);
+        }
+        if (adjustments.saturate !== 0) {
+            parts.push(`${getStrength(adjustments.saturate)} ${adjustments.saturate > 0 ? 'increase' : 'decrease'} the saturation`);
+        }
+        if (adjustments.blur > 0) {
+            parts.push(`apply a ${getStrength(adjustments.blur * 20)} blur`);
+        }
 
-    const contrastPrompt = `${direction} the contrast ${strength}.`;
+        if (parts.length === 0) return '';
+        if (parts.length === 1) return `${parts[0].charAt(0).toUpperCase() + parts[0].slice(1)}.`;
+        
+        const lastPart = parts.pop();
+        return `${parts.join(', ').charAt(0).toUpperCase() + parts.join(', ').slice(1)}, and ${lastPart}.`;
+    };
+
+    const handleApplyAdjustmentsAI = async () => {
+        const adjustmentPrompt = generateAdjustmentPrompt();
+        if (!adjustmentPrompt) {
+            setIsAdjusting(false);
+            return;
+        }
+        setIsAdjusting(false);
+        await applyAIGeneration(adjustmentPrompt);
+        resetAdjustments();
+    };
+
+    const handleDirectDownload = () => {
+        const imageSrc = `data:image/png;base64,${currentEditedImage}`;
+        const img = new Image();
+        img.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+
+            ctx.filter = `brightness(${100 + adjustments.brightness}%) contrast(${100 + adjustments.contrast}%) saturate(${100 + adjustments.saturate}%) blur(${adjustments.blur}px)`;
+            ctx.drawImage(img, 0, 0);
+
+            const link = document.createElement('a');
+            link.download = `adjusted-${originalImage?.name || 'image.png'}`;
+            link.href = canvas.toDataURL('image/png');
+            link.click();
+        };
+        img.src = imageSrc;
+    };
+
+    const resetAdjustments = () => {
+        setAdjustments({ brightness: 0, contrast: 0, saturate: 0, blur: 0 });
+    };
     
-    setIsAdjustingContrast(false);
-    await applyAIGeneration(contrastPrompt);
-    setContrastValue(0);
-  };
-
-
   const handleUndo = () => {
     if (historyIndex >= 0) { // Can undo to original state
       const newIndex = historyIndex - 1;
@@ -341,6 +406,165 @@ const ImageEditor: React.FC = () => {
     }
   }
   
+    // Cropping Handlers
+    const handleCropStart = () => {
+        const imageEl = cropImageRef.current;
+        if (!imageEl) return;
+        setIsCropping(true);
+        const rect = imageEl.getBoundingClientRect();
+        const initialSize = Math.min(rect.width, rect.height) * 0.8;
+        setCropBox({
+            x: (rect.width - initialSize) / 2,
+            y: (rect.height - initialSize) / 2,
+            width: initialSize,
+            height: initialSize
+        });
+        setActiveAspectRatio('freeform');
+    };
+
+    const handleApplyCrop = () => {
+        const imageEl = cropImageRef.current;
+        if (!imageEl) return;
+
+        const canvas = document.createElement('canvas');
+        const scaleX = imageEl.naturalWidth / imageEl.width;
+        const scaleY = imageEl.naturalHeight / imageEl.height;
+
+        const sourceX = cropBox.x * scaleX;
+        const sourceY = cropBox.y * scaleY;
+        const sourceWidth = cropBox.width * scaleX;
+        const sourceHeight = cropBox.height * scaleY;
+
+        canvas.width = sourceWidth;
+        canvas.height = sourceHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        ctx.drawImage(imageEl, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, sourceWidth, sourceHeight);
+
+        const mimeType = originalImage?.mimeType || 'image/png';
+        const croppedImageBase64 = canvas.toDataURL(mimeType).split(',')[1];
+        
+        const newImageFile = {
+            base64: croppedImageBase64,
+            mimeType: mimeType,
+            name: `cropped-${originalImage?.name || 'image.png'}`
+        }
+
+        setOriginalImage(newImageFile);
+        setHistory([{ imageBase64: croppedImageBase64, prompt: 'Cropped' }]);
+        setHistoryIndex(0);
+        setIsCropping(false);
+        setPrompt('');
+    };
+
+    const handleAspectRatioChange = (ratioKey: string) => {
+        setActiveAspectRatio(ratioKey);
+        const imageEl = cropImageRef.current;
+        if (!imageEl || !cropBox.width || !cropBox.height) return;
+
+        const ratio = aspectRatios[ratioKey];
+        if (!ratio) return;
+
+        const { x, y, width, height } = cropBox;
+        let newWidth = width;
+        let newHeight = height;
+
+        if (width / height > ratio) {
+            newWidth = height * ratio;
+        } else {
+            newHeight = width / ratio;
+        }
+        
+        setCropBox({
+            width: newWidth,
+            height: newHeight,
+            x: x + (width - newWidth) / 2,
+            y: y + (height - newHeight) / 2,
+        });
+    };
+    
+    // Effect for handling crop box dragging
+    useEffect(() => {
+        const handleMouseMove = (e: MouseEvent) => {
+            if (!draggingHandle || !cropImageRef.current) return;
+            
+            const rect = cropImageRef.current.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseY = e.clientY - rect.top;
+
+            const dx = mouseX - startDragState.current.x;
+            const dy = mouseY - startDragState.current.y;
+            let { x, y, width, height } = startDragState.current.box;
+            
+            const ratio = aspectRatios[activeAspectRatio];
+
+            if (draggingHandle.includes('right')) {
+                width += dx;
+                if(ratio) height = width / ratio;
+            }
+            if (draggingHandle.includes('left')) {
+                width -= dx;
+                x += dx;
+                if(ratio) {
+                    const h_old = height;
+                    height = width / ratio;
+                    y += (h_old - height) / 2;
+                }
+            }
+            if (draggingHandle.includes('bottom')) {
+                height += dy;
+                 if(ratio) width = height * ratio;
+            }
+            if (draggingHandle.includes('top')) {
+                height -= dy;
+                y += dy;
+                if(ratio) {
+                    const w_old = width;
+                    width = height * ratio;
+                    x += (w_old - width) / 2;
+                }
+            }
+            if (draggingHandle === 'box') {
+                x += dx;
+                y += dy;
+            }
+
+            // Clamp to boundaries
+            if (x < 0) { x = 0; }
+            if (y < 0) { y = 0; }
+            if (x + width > rect.width) { width = rect.width - x; }
+            if (y + height > rect.height) { height = rect.height - y; }
+
+            setCropBox({ x, y, width, height });
+        };
+
+        const handleMouseUp = () => {
+            setDraggingHandle(null);
+        };
+
+        if (draggingHandle) {
+            window.addEventListener('mousemove', handleMouseMove);
+            window.addEventListener('mouseup', handleMouseUp);
+        }
+
+        return () => {
+            window.removeEventListener('mousemove', handleMouseMove);
+            window.removeEventListener('mouseup', handleMouseUp);
+        };
+    }, [draggingHandle, activeAspectRatio]);
+
+    const handleMouseDownOnHandle = (e: React.MouseEvent, handle: string) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setDraggingHandle(handle);
+        startDragState.current = {
+            x: e.clientX,
+            y: e.clientY,
+            box: cropBox
+        };
+    };
+
   useEffect(() => {
     if (isAnnotating && canvasRef.current && currentEditedImage) {
         const canvas = canvasRef.current;
@@ -356,15 +580,23 @@ const ImageEditor: React.FC = () => {
   }, [isAnnotating, currentEditedImage]);
 
   const canGenerate = (originalImage || currentEditedImage) && prompt.trim().length > 0 && !isLoading;
-  const canUndo = historyIndex >= 0;
+  const canUndo = historyIndex > 0;
   const canRedo = historyIndex < history.length - 1;
-  const isEditingMode = isAnnotating || isAdjustingContrast;
+  const isEditingMode = isAnnotating || isAdjusting || isCropping;
 
   const displayedImageSrc = showOriginal
     ? `data:${originalImage?.mimeType};base64,${originalImage?.base64}`
     : `data:image/png;base64,${currentEditedImage}`;
   
   const resultImageSrc = `data:image/png;base64,${currentEditedImage}`;
+
+  const imageForEditingOrCroppingSrc = currentEditedImage ? `data:image/png;base64,${currentEditedImage}` : `data:${originalImage?.mimeType};base64,${originalImage?.base64}`;
+
+    const adjustmentFilterStyle = {
+        filter: isAdjusting
+            ? `brightness(${100 + adjustments.brightness}%) contrast(${100 + adjustments.contrast}%) saturate(${100 + adjustments.saturate}%) blur(${adjustments.blur}px)`
+            : 'none',
+    };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 animate-fade-in">
@@ -514,19 +746,38 @@ const ImageEditor: React.FC = () => {
               <span>{error}</span>
             </div>
           )}
-          {!isLoading && !error && currentEditedImage && originalImage && (
+          {!isLoading && !error && (originalImage || currentEditedImage) && (
             <div className="w-full animate-reveal flex flex-col items-center gap-4">
-              <div ref={imageContainerRef} className="relative w-full flex items-center justify-center" style={{ maxHeight: '400px' }}>
+              <div ref={imageContainerRef} className="relative w-full flex items-center justify-center" style={{ maxHeight: '450px' }}>
                 <img 
-                    src={isAnnotating || isAdjustingContrast ? resultImageSrc : displayedImageSrc} 
-                    alt={isAnnotating ? "Annotating" : (showOriginal ? "Original" : "Edited")} 
+                    ref={cropImageRef}
+                    src={isCropping ? imageForEditingOrCroppingSrc : (isAnnotating || isAdjusting ? resultImageSrc : displayedImageSrc)}
+                    alt={isCropping ? "Cropping" : (isAnnotating ? "Annotating" : (showOriginal ? "Original" : "Edited"))} 
                     className="max-w-full max-h-full object-contain rounded-lg transition-all duration-300" 
                     style={{ 
-                        opacity: isAnnotating ? 0.7 : 1, 
-                        maxHeight: '400px',
-                        filter: isAdjustingContrast ? `contrast(${100 + contrastValue}%)` : 'none',
+                        opacity: (isAnnotating || isCropping) ? 0.7 : 1, 
+                        maxHeight: '450px',
+                        ...adjustmentFilterStyle,
                     }}
                 />
+                {isCropping && cropImageRef.current && (
+                    <div className="absolute top-0 left-0 w-full h-full">
+                       <div
+                            className="absolute border-2 border-dashed border-white cursor-move"
+                            style={{
+                                transform: `translate(${cropBox.x}px, ${cropBox.y}px)`,
+                                width: cropBox.width,
+                                height: cropBox.height,
+                            }}
+                             onMouseDown={(e) => handleMouseDownOnHandle(e, 'box')}
+                        >
+                            <div className="absolute -top-1 -left-1 w-3 h-3 border-2 border-white bg-slate-800 cursor-nwse-resize" onMouseDown={(e) => handleMouseDownOnHandle(e, 'top-left')} />
+                            <div className="absolute -top-1 -right-1 w-3 h-3 border-2 border-white bg-slate-800 cursor-nesw-resize" onMouseDown={(e) => handleMouseDownOnHandle(e, 'top-right')} />
+                            <div className="absolute -bottom-1 -left-1 w-3 h-3 border-2 border-white bg-slate-800 cursor-nesw-resize" onMouseDown={(e) => handleMouseDownOnHandle(e, 'bottom-left')} />
+                            <div className="absolute -bottom-1 -right-1 w-3 h-3 border-2 border-white bg-slate-800 cursor-nwse-resize" onMouseDown={(e) => handleMouseDownOnHandle(e, 'bottom-right')} />
+                        </div>
+                    </div>
+                )}
                 {isAnnotating && (
                     <canvas
                         ref={canvasRef}
@@ -553,8 +804,29 @@ const ImageEditor: React.FC = () => {
                         }}
                     />
                 )}
-                {!isEditingMode && <span className="absolute top-2 left-2 bg-black/60 text-white text-xs px-2 py-1 rounded-full">{showOriginal ? "Original" : "Edited"}</span>}
+                {!isEditingMode && currentEditedImage && <span className="absolute top-2 left-2 bg-black/60 text-white text-xs px-2 py-1 rounded-full">{showOriginal ? "Original" : "Edited"}</span>}
               </div>
+
+                {isCropping && (
+                    <div className="bg-slate-900/80 p-3 rounded-lg w-full max-w-lg flex flex-col items-center gap-4 animate-fade-in">
+                        <div className="flex items-center gap-2">
+                             {Object.keys(aspectRatios).map(ratioKey => (
+                                <button
+                                    key={ratioKey}
+                                    onClick={() => handleAspectRatioChange(ratioKey)}
+                                    className={`px-3 py-1 rounded-md text-sm transition-colors ${activeAspectRatio === ratioKey ? 'bg-indigo-600 text-white' : 'bg-slate-700 hover:bg-slate-600'}`}
+                                >
+                                    {ratioKey}
+                                </button>
+                            ))}
+                        </div>
+                        <div className="flex items-center gap-2">
+                           <button onClick={handleApplyCrop} className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-1 px-4 rounded-md text-sm transition-colors">Apply Crop</button>
+                           <button onClick={() => setIsCropping(false)} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-1 px-3 rounded-md text-sm transition-colors">Cancel</button>
+                        </div>
+                    </div>
+                )}
+
 
               {isAnnotating && (
                 <div className="bg-slate-900/80 p-3 rounded-lg w-full max-w-md flex items-center gap-4 animate-fade-in">
@@ -573,85 +845,108 @@ const ImageEditor: React.FC = () => {
                 </div>
               )}
               
-              {isAdjustingContrast && (
-                <div className="bg-slate-900/80 p-3 rounded-lg w-full max-w-sm flex flex-col items-center gap-3 animate-fade-in">
-                    <div className="w-full flex items-center gap-4">
-                        <label htmlFor="contrast-slider" className="text-sm font-medium text-slate-300 whitespace-nowrap">Contrast: <span className="font-mono">{contrastValue}</span></label>
-                        <input
-                            type="range"
-                            id="contrast-slider"
-                            min="-100"
-                            max="100"
-                            value={contrastValue}
-                            onChange={(e) => setContrastValue(Number(e.target.value))}
+              {isAdjusting && (
+                <div className="bg-slate-900/80 p-4 rounded-lg w-full max-w-md flex flex-col gap-4 animate-fade-in">
+                    <div className="grid grid-cols-[auto,1fr,auto] items-center gap-x-3 gap-y-2 text-sm">
+                        {['Brightness', 'Contrast', 'Saturate'].map(adj => (
+                            <React.Fragment key={adj}>
+                                <label htmlFor={`${adj.toLowerCase()}-slider`} className="font-medium text-slate-300">{adj}</label>
+                                <input
+                                    type="range" id={`${adj.toLowerCase()}-slider`} min="-100" max="100"
+                                    value={adjustments[adj.toLowerCase() as keyof typeof adjustments]}
+                                    onChange={(e) => setAdjustments(prev => ({ ...prev, [adj.toLowerCase()]: Number(e.target.value) }))}
+                                    className="flex-grow"
+                                />
+                                <span className="font-mono w-10 text-right">{adjustments[adj.toLowerCase() as keyof typeof adjustments]}</span>
+                            </React.Fragment>
+                        ))}
+                         <label htmlFor="blur-slider" className="font-medium text-slate-300">Blur</label>
+                         <input
+                            type="range" id="blur-slider" min="0" max="10" step="0.1"
+                            value={adjustments.blur}
+                            onChange={(e) => setAdjustments(prev => ({ ...prev, blur: Number(e.target.value) }))}
                             className="flex-grow"
-                        />
+                         />
+                         <span className="font-mono w-10 text-right">{adjustments.blur.toFixed(1)}</span>
                     </div>
-                     <div className="flex items-center gap-2">
-                        <button onClick={handleApplyContrast} className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-1 px-4 rounded-md text-sm transition-colors">Apply</button>
-                        <button onClick={() => { setIsAdjustingContrast(false); setContrastValue(0); }} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-1 px-3 rounded-md text-sm transition-colors">Cancel</button>
+                     <div className="flex items-center gap-2 justify-end border-t border-slate-700 pt-3">
+                        <button onClick={resetAdjustments} className="bg-slate-600 hover:bg-slate-500 text-white font-bold py-1 px-3 rounded-md text-sm transition-colors">Reset</button>
+                        <button onClick={handleDirectDownload} className="inline-flex items-center gap-2 bg-teal-600 hover:bg-teal-500 text-white font-bold py-1 px-3 rounded-md text-sm transition-colors"><DownloadIcon className="w-4 h-4" /> Download</button>
+                        <button onClick={handleApplyAdjustmentsAI} className="inline-flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-1 px-4 rounded-md text-sm transition-colors"><SparklesIcon className="w-4 h-4"/> Apply via AI</button>
+                        <button onClick={() => { setIsAdjusting(false); resetAdjustments(); }} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-1 px-3 rounded-md text-sm transition-colors">Cancel</button>
                     </div>
                 </div>
               )}
 
 
-              <div className="flex items-center gap-2 flex-wrap justify-center">
-                <button
-                  onClick={handleUndo}
-                  disabled={!canUndo || isEditingMode}
-                  className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  title="Undo"
-                >
-                  <UndoIcon className="w-5 h-5" />
-                  Undo
-                </button>
-                 <button
-                  onClick={handleRedo}
-                  disabled={!canRedo || isEditingMode}
-                  className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  title="Redo"
-                >
-                  <RedoIcon className="w-5 h-5" />
-                  Redo
-                </button>
-                 <button
-                  onClick={() => setIsAdjustingContrast(true)}
-                  disabled={isEditingMode || !currentEditedImage}
-                  className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  title="Adjust Contrast"
-                >
-                    <ContrastIcon className="w-5 h-5" />
-                    Adjust Contrast
-                </button>
-                <button
-                  onClick={() => setIsAnnotating(true)}
-                  disabled={isEditingMode || !currentEditedImage}
-                  className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                  title="Annotate & Refine"
-                >
-                    <BrushIcon className="w-5 h-5" />
-                    Annotate & Refine
-                </button>
-                <button
-                  onClick={() => setShowOriginal(!showOriginal)}
-                  disabled={isEditingMode}
-                  className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50"
-                >
-                  <CompareIcon className="w-5 h-5" />
-                  {showOriginal ? 'View Edited' : 'Compare'}
-                </button>
-                <a 
-                  href={`data:image/png;base64,${currentEditedImage}`} 
-                  download={`edited-${originalImage?.name || 'image.png'}`}
-                  className={`inline-flex items-center gap-2 bg-teal-600 hover:bg-teal-500 text-white font-bold py-2 px-4 rounded-lg transition-colors ${isEditingMode ? 'opacity-50 pointer-events-none' : ''}`}
-                >
-                  <DownloadIcon className="w-5 h-5" />
-                  Download
-                </a>
-              </div>
+              {currentEditedImage && (
+                <div className="flex items-center gap-2 flex-wrap justify-center">
+                    <button
+                        onClick={handleUndo}
+                        disabled={!canUndo || isEditingMode}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Undo"
+                        >
+                        <UndoIcon className="w-5 h-5" />
+                        Undo
+                    </button>
+                    <button
+                        onClick={handleRedo}
+                        disabled={!canRedo || isEditingMode}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Redo"
+                        >
+                        <RedoIcon className="w-5 h-5" />
+                        Redo
+                    </button>
+                    <button
+                        onClick={handleCropStart}
+                        disabled={isEditingMode}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Crop & Resize"
+                    >
+                        <CropIcon className="w-5 h-5" />
+                        Crop & Resize
+                    </button>
+                    <button
+                        onClick={() => setIsAdjusting(true)}
+                        disabled={isEditingMode || !currentEditedImage}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Adjustments"
+                        >
+                        <AdjustmentsIcon className="w-5 h-5" />
+                        Adjustments
+                    </button>
+                    <button
+                        onClick={() => setIsAnnotating(true)}
+                        disabled={isEditingMode || !currentEditedImage}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        title="Annotate & Refine"
+                        >
+                        <BrushIcon className="w-5 h-5" />
+                        Annotate & Refine
+                    </button>
+                    <button
+                        onClick={() => setShowOriginal(!showOriginal)}
+                        disabled={isEditingMode}
+                        className="inline-flex items-center gap-2 bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-4 rounded-lg transition-colors disabled:opacity-50"
+                        >
+                        <CompareIcon className="w-5 h-5" />
+                        {showOriginal ? 'View Edited' : 'Compare'}
+                    </button>
+                    <a 
+                        href={`data:image/png;base64,${currentEditedImage}`} 
+                        download={`edited-${originalImage?.name || 'image.png'}`}
+                        className={`inline-flex items-center gap-2 bg-teal-600 hover:bg-teal-500 text-white font-bold py-2 px-4 rounded-lg transition-colors ${isEditingMode ? 'opacity-50 pointer-events-none' : ''}`}
+                        >
+                        <DownloadIcon className="w-5 h-5" />
+                        Download
+                    </a>
+                </div>
+              )}
             </div>
           )}
-          {!isLoading && !error && !currentEditedImage && (
+          {!isLoading && !error && !originalImage && !currentEditedImage && (
             <div className="text-center text-slate-500 p-4">
               <SparklesIcon className="w-16 h-16 mx-auto mb-4 opacity-30" />
               <p>Your creative edit will appear here.</p>
